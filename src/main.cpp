@@ -1,8 +1,11 @@
-// Live audio signal and spectrum analyzer for the M5Stack StickS3.
+// Live audio signal/spectrum analyzer and guitar tuner for the M5Stack StickS3.
+//   Front button (BtnA): hold = switch analyzer/tuner, click = band-pass filter
+//   Side button  (BtnB): click = freeze the screen
 #include <M5Unified.h>
 #include <math.h>
+#include "dsp.h"
 
-static constexpr int SAMPLE_RATE = 16000;   // Hz, so the spectrum covers 0-8000 Hz
+static constexpr int SAMPLE_RATE = dsp::SAMPLE_RATE;  // Hz, so the spectrum covers 0-8000 Hz
 static constexpr int FFT_SIZE = 1024;       // 64 ms of audio, 15.6 Hz per bin
 static constexpr int BINS = FFT_SIZE / 2;
 static constexpr int MIN_BIN = 4;           // ignore DC and rumble below ~62 Hz
@@ -25,6 +28,12 @@ static float signal_[FFT_SIZE];             // samples with the DC offset remove
 static float magDb[BINS];
 
 static M5Canvas canvas(&M5.Display);
+
+static_assert(dsp::PITCH_SIZE == 2 * FFT_SIZE, "tuner window is two mic blocks");
+static float history[dsp::PITCH_SIZE];      // last two mic blocks, for the tuner
+static dsp::PitchSmoother smoother;
+static dsp::BandPass bandPass;
+static bool tunerMode = false, filterOn = false, frozen = false;
 
 static void initTables() {
   for (int i = 0; i < FFT_SIZE; i++)
@@ -62,7 +71,7 @@ static void fft() {
 }
 
 // Fills magDb[] and returns the dominant frequency in Hz (0 if too quiet).
-static float analyze(const int16_t* samples) {
+static float analyze(const float* samples) {
   float mean = 0;
   for (int i = 0; i < FFT_SIZE; i++) mean += samples[i];
   mean /= FFT_SIZE;
@@ -138,8 +147,73 @@ static void drawScreen(float hz) {
   canvas.setCursor(2, 1);
   if (hz > 0) canvas.printf("Peak %4.0f Hz", hz);
   else canvas.print("Peak  --- Hz");
+  if (filterOn) {
+    canvas.setTextColor(TFT_MAGENTA);
+    canvas.setCursor(W - 72, 1);
+    canvas.print("BPF");
+  }
   drawWaveform();
   drawSpectrum();
+}
+
+static void drawTuner(float hz) {
+  canvas.fillSprite(TFT_BLACK);
+  canvas.setTextSize(1);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.setCursor(2, 2);
+  canvas.print("GUITAR TUNER");
+
+  const int barY = 112, half = 112, mid = W / 2;   // needle spans -50..+50 cents
+  canvas.drawFastHLine(mid - half, barY, 2 * half, TFT_DARKGREY);
+  for (int c = -50; c <= 50; c += 25)
+    canvas.drawFastVLine(mid + c * half / 50, barY - 6, 12, c == 0 ? TFT_WHITE : TFT_DARKGREY);
+  canvas.setCursor(2, H - 9);
+  canvas.print("FLAT");
+  canvas.setCursor(W - 32, H - 9);
+  canvas.print("SHARP");
+
+  if (hz <= 0) {
+    canvas.setTextSize(2);
+    canvas.setCursor(48, 50);
+    canvas.print("Play a string");
+    return;
+  }
+  const auto& str = dsp::STRINGS[dsp::nearestString(hz)];
+  float cents = dsp::centsBetween(hz, str.hz);
+  bool inTune = fabsf(cents) <= 5;
+  uint16_t color = inTune ? TFT_GREEN : (fabsf(cents) <= 15 ? TFT_YELLOW : TFT_RED);
+
+  canvas.setTextColor(color);
+  canvas.setTextSize(6);
+  canvas.setCursor(8, 20);
+  canvas.print(str.name);
+
+  canvas.setTextColor(TFT_WHITE);
+  canvas.setTextSize(2);
+  canvas.setCursor(100, 20);
+  canvas.printf("%6.1f Hz", hz);
+  canvas.setTextSize(1);
+  canvas.setCursor(100, 40);
+  canvas.printf("target %.2f Hz", str.hz);
+  canvas.setTextColor(color);
+  canvas.setTextSize(3);
+  canvas.setCursor(100, 56);
+  canvas.printf("%+.0f c", cents);
+  canvas.setTextSize(2);
+  canvas.setCursor(8, 82);
+  canvas.print(inTune ? "IN TUNE" : (cents < 0 ? "tune UP" : "tune DOWN"));
+
+  int x = mid + (int)(constrain(cents, -50.0f, 50.0f) * half / 50);
+  canvas.fillRect(x - 3, barY - 14, 7, 24, color);
+}
+
+static void showFrame() {
+  if (frozen) {
+    canvas.setTextSize(2);
+    canvas.setTextColor(TFT_BLACK, TFT_ORANGE);
+    canvas.setCursor(W - 30, 1);
+    canvas.print("||");
+  }
   canvas.pushSprite(0, 0);
 }
 
@@ -152,6 +226,13 @@ void setup() {
   canvas.setColorDepth(16);
   canvas.createSprite(W, H);
   initTables();
+  bandPass.reset();
+  M5.BtnA.setHoldThresh(600);
+
+  // Lower than the default gain (16), which clipped on loud sounds.
+  auto mic = M5.Mic.config();
+  mic.magnification = 8;
+  M5.Mic.config(mic);
 
   // Mic and speaker share the audio codec: stop the speaker first.
   M5.Speaker.end();
@@ -163,21 +244,51 @@ void setup() {
 
 void loop() {
   M5.update();
+  int key = Serial.read();  // USB test keys: m = mode, f = filter
+  if (M5.BtnA.wasHold() || key == 'm') {
+    tunerMode = !tunerMode;
+    frozen = false;
+    smoother.reset();
+  } else if ((M5.BtnA.wasClicked() || key == 'f') && !tunerMode && !frozen) {
+    filterOn = !filterOn;
+    bandPass.reset();
+  }
+  if (M5.BtnB.wasClicked()) {
+    frozen = !frozen;
+    if (frozen) showFrame();  // add the freeze mark to the picture on screen
+    else smoother.reset();
+  }
 
   // record() queues a buffer and waits while the queue is already full.
   if (!M5.Mic.record(audio[recIndex], FFT_SIZE, SAMPLE_RATE)) { delay(1); return; }
   recIndex = (recIndex + 1) % 3;
   // The buffer that will be reused next is the oldest one, already filled.
   const int16_t* ready = audio[recIndex];
+  if (frozen) return;
 
-  float hz = analyze(ready);
-  drawScreen(hz);
+  // The tuner always gets unfiltered audio: the filter would remove low strings.
+  memmove(history, history + FFT_SIZE, sizeof(float) * FFT_SIZE);
+  for (int i = 0; i < FFT_SIZE; i++) history[FFT_SIZE + i] = ready[i];
+
+  float hz;
+  if (tunerMode) {
+    hz = smoother.update(dsp::detectPitch(history));
+    drawTuner(hz);
+  } else {
+    static float block[FFT_SIZE];
+    for (int i = 0; i < FFT_SIZE; i++)
+      block[i] = filterOn ? bandPass.process(ready[i]) : ready[i];
+    hz = analyze(block);
+    drawScreen(hz);
+  }
+  showFrame();
 
   static uint32_t lastLog = 0;
   if (millis() - lastLog > 500) {
     lastLog = millis();
     float peakAbs = 0;
-    for (int i = 0; i < FFT_SIZE; i++) peakAbs = fmaxf(peakAbs, fabsf(signal_[i]));
-    Serial.printf("peak_hz=%.1f amplitude=%.0f\n", hz, peakAbs);
+    for (int i = 0; i < FFT_SIZE; i++) peakAbs = fmaxf(peakAbs, fabsf(history[FFT_SIZE + i]));
+    Serial.printf("mode=%s filter=%d hz=%.2f raw_peak=%.0f\n",
+                  tunerMode ? "tuner" : "analyzer", filterOn, hz, peakAbs);
   }
 }
