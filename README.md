@@ -65,7 +65,7 @@ pio run -e selftest -t upload       # on-device tests; results print over USB
 - analyzer: with tones containing several harmonics, turning the filter on moved the dominant peak into the passband
 - an earlier version of the analyzer (tag `analyzer-v1`) read 500, 1000 and 3000 Hz pure tones within 0.2 Hz, and its screen was checked by eye
 
-**Not tested yet:** a real guitar, the tuner screen by eye, the physical buttons and the freeze function.
+**Checked by hand on the board:** the items listed under Controls (mode switch, filter and freeze buttons) and playing a real guitar all worked. The tuner's accuracy on a real guitar was not measured against a reference tuner.
 
 ## Limitations
 
