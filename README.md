@@ -5,7 +5,11 @@ Firmware for the M5Stack StickS3 (ESP32-S3) that uses the built-in microphone as
 - a **live analyzer**: waveform, FFT spectrum and dominant frequency in Hz, with an optional band-pass filter
 - a **guitar tuner**: nearest string in standard tuning, measured Hz, cents flat or sharp, and a needle
 
-Built with [Claude Code](https://claude.com/claude-code).
+Built with Claude Code
+
+https://github.com/user-attachments/assets/9dacb832-df3f-4e93-a09f-e8b8e5a87d29
+
+
 
 ## Controls
 
